@@ -4,7 +4,10 @@ import Link from "next/link";
 import { useMemo, useState } from "react";
 import * as XLSX from "xlsx";
 import { supabase } from "../../../lib/supabase";
-import { fetchActiveBusiness } from "../../../lib/activeBusiness";
+import {
+  fetchActiveBusiness,
+  fetchMyBusinesses,
+} from "../../../lib/activeBusiness";
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -280,6 +283,21 @@ function rowProblem(row) {
     return "Invalid invoice number";
   }
 
+  // The same number can't be used by both companies.
+  if (row.other_company) {
+    return `Already used by ${row.other_company}`;
+  }
+
+  // RL numbers belong to Right Inventories London, RI to Right Inventories.
+  if (
+    row.expected_prefix &&
+    !normaliseInvoiceNumber(row.invoice_number).startsWith(
+      row.expected_prefix
+    )
+  ) {
+    return `Wrong company: this company's numbers start with ${row.expected_prefix}`;
+  }
+
   if (!row.issue_date) {
     return "Invalid date";
   }
@@ -348,6 +366,10 @@ export default function ImportInvoicesPage() {
   const [deletedInvoiceMap, setDeletedInvoiceMap] =
     useState(new Map());
 
+  // invoice number -> name of the other company that already uses it
+  const [otherCompanyMap, setOtherCompanyMap] =
+    useState(new Map());
+
   const importableRows = useMemo(
     () =>
       rows.filter(
@@ -406,7 +428,7 @@ export default function ImportInvoicesPage() {
     } = await fetchActiveBusiness(
         supabase,
         user.id,
-        "id, business_name, default_vat_rate"
+        "id, business_name, default_vat_rate, invoice_profile, invoice_prefix"
       );
 
     if (businessError) {
@@ -491,23 +513,36 @@ export default function ImportInvoicesPage() {
       return {
         activeNumbers: new Set(),
         deletedMap: new Map(),
+        otherMap: new Map(),
       };
     }
 
+    // Look in every company you own, not just the selected one:
+    // the database won't allow the same number twice.
     const { data, error } = await supabase
       .from("invoices")
-      .select(
-        "id, invoice_number, deleted_at"
-      )
-      .eq("business_id", businessId)
+      .select("id, invoice_number, deleted_at, business_id")
       .in("invoice_number", invoiceNumbers);
 
     if (error) {
       throw error;
     }
 
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+
+    const { data: companies } = user
+      ? await fetchMyBusinesses(supabase, user.id, "id, business_name")
+      : { data: [] };
+
+    const companyName = new Map(
+      (companies || []).map((company) => [company.id, company.business_name])
+    );
+
     const activeNumbers = new Set();
     const deletedMap = new Map();
+    const otherMap = new Map();
 
     for (const invoice of data || []) {
       const number = normaliseInvoiceNumber(
@@ -515,6 +550,16 @@ export default function ImportInvoicesPage() {
       );
 
       if (!number) continue;
+
+      if (invoice.business_id !== businessId) {
+        otherMap.set(
+          number,
+          `${companyName.get(invoice.business_id) || "your other company"}${
+            invoice.deleted_at ? " (in its deleted invoices)" : ""
+          }`
+        );
+        continue;
+      }
 
       if (invoice.deleted_at) {
         deletedMap.set(number, invoice.id);
@@ -526,6 +571,7 @@ export default function ImportInvoicesPage() {
     return {
       activeNumbers,
       deletedMap,
+      otherMap,
     };
   }
 
@@ -684,6 +730,7 @@ export default function ImportInvoicesPage() {
       const {
         activeNumbers,
         deletedMap,
+        otherMap,
       } = await checkInvoiceNumbers(
         businessData.id,
         parsed
@@ -693,6 +740,14 @@ export default function ImportInvoicesPage() {
 
       setActiveInvoiceNumbers(activeNumbers);
       setDeletedInvoiceMap(deletedMap);
+      setOtherCompanyMap(otherMap);
+
+      const expectedPrefix =
+        businessData.invoice_profile === "custom"
+          ? String(businessData.invoice_prefix || "RI")
+              .toUpperCase()
+              .replace(/[^A-Z0-9]/g, "") || "RI"
+          : "RL";
 
       setRows(
         parsed.map((row) => ({
@@ -705,6 +760,9 @@ export default function ImportInvoicesPage() {
             deletedMap.get(
               row.invoice_number
             ) || null,
+          other_company:
+            otherMap.get(row.invoice_number) || null,
+          expected_prefix: expectedPrefix,
 
           // Nothing is selected automatically.
           selected: false,
@@ -782,6 +840,9 @@ export default function ImportInvoicesPage() {
             deletedInvoiceMap.get(
               invoiceNumber
             ) || null;
+
+          updated.other_company =
+            otherCompanyMap.get(invoiceNumber) || null;
 
         }
 
